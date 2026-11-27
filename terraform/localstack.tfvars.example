@@ -1,0 +1,10 @@
+use_localstack  = true
+aws_region      = "us-east-1"
+aws_access_key  = "test"
+aws_secret_key  = "test"
+s3_endpoint     = "http://localhost:4566"
+lambda_endpoint = "http://localhost:4566"
+iam_endpoint    = "http://localhost:4566"
+sts_endpoint    = "http://localhost:4566"
+bucket_name     = "nardi-tech-lab-archive"
+force_destroy   = true
