@@ -1,4 +1,8 @@
-.PHONY: test test-race vet lint migrate producer consumer lambda-zip tf-fmt tf-validate up down
+.PHONY: test test-race vet lint cover cover-check migrate producer consumer lambda-zip tf-fmt tf-validate up down
+
+# Floor for statement coverage of ./internal (cmd/ is excluded, matching Sonar).
+COVER_MIN ?= 70
+COVERPROFILE ?= coverage.out
 
 test:
 	go test -count=1 ./...
@@ -11,6 +15,19 @@ vet:
 
 lint:
 	golangci-lint run
+
+cover:
+	go test -count=1 -timeout 25m -covermode=atomic -coverpkg=./internal/... -coverprofile=$(COVERPROFILE) ./...
+
+cover-check: cover
+	@total=$$(go tool cover -func=$(COVERPROFILE) | awk '/^total:/ { gsub(/%/, "", $$3); print $$3 }'); \
+	echo "coverage $${total}% (floor $(COVER_MIN)%)"; \
+	awk -v total="$$total" -v min="$(COVER_MIN)" 'BEGIN { \
+		if (total + 0 < min + 0) { \
+			printf "coverage %.1f%% is below the %s%% floor\n", total, min; \
+			exit 1; \
+		} \
+	}'
 
 migrate:
 	go run ./cmd/migrate
