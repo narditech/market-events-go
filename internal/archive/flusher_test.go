@@ -70,10 +70,54 @@ func TestFlushUploadErrorDoesNotMarkDelivered(t *testing.T) {
 	}
 }
 
+func TestFlushMarkDeliveredErrorLeavesRowsPendingAndRetries(t *testing.T) {
+	t.Parallel()
+
+	store := &memOutbox{
+		pending: []Pending{
+			{ID: 11, EventID: "e11", Payload: json.RawMessage(`{"n":11}`), CreatedAt: time.Date(2024, 6, 1, 0, 0, 0, 0, time.UTC)},
+		},
+		markErr: errors.New("postgres unavailable"),
+	}
+	upload := &memUpload{}
+	f := &Flusher{Store: store, Upload: upload, BatchSize: 10, Log: discardLog()}
+
+	if err := f.Flush(context.Background()); err == nil {
+		t.Fatal("expected mark delivered error")
+	}
+	if len(upload.objs) != 1 {
+		t.Fatalf("upload objects = %d, want 1", len(upload.objs))
+	}
+	if len(store.marked) != 0 {
+		t.Fatalf("marked = %#v", store.marked)
+	}
+	if len(store.pending) != 1 || store.pending[0].ID != 11 {
+		t.Fatalf("pending = %+v", store.pending)
+	}
+
+	store.markErr = nil
+	if err := f.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(upload.keys) != 2 {
+		t.Fatalf("retry uploads = %d, want 2 (%v)", len(upload.keys), upload.keys)
+	}
+	if upload.keys[0] != upload.keys[1] {
+		t.Fatalf("retry key = %q, want %q", upload.keys[1], upload.keys[0])
+	}
+	if len(store.marked) != 1 || len(store.marked[0]) != 1 || store.marked[0][0] != 11 {
+		t.Fatalf("marked = %#v", store.marked)
+	}
+	if len(store.pending) != 0 {
+		t.Fatalf("pending left: %+v", store.pending)
+	}
+}
+
 type memOutbox struct {
 	pending []Pending
 	marked  [][]int64
 	keys    []string
+	markErr error
 }
 
 func (m *memOutbox) Pending(_ context.Context, limit int) ([]Pending, error) {
@@ -86,6 +130,9 @@ func (m *memOutbox) Pending(_ context.Context, limit int) ([]Pending, error) {
 }
 
 func (m *memOutbox) MarkDelivered(_ context.Context, ids []int64, objectKey string) error {
+	if m.markErr != nil {
+		return m.markErr
+	}
 	m.marked = append(m.marked, append([]int64(nil), ids...))
 	m.keys = append(m.keys, objectKey)
 	drop := map[int64]bool{}

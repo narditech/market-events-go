@@ -165,17 +165,21 @@ Invalid JSON and events that fail validation are counted on `market_events_consu
 
 ## Tests
 
-Unit tests cover validation, position sequences, archive batching, and the summary math. Integration tests use testcontainers-go for PostgreSQL, Kafka, and LocalStack. They need a working Docker daemon.
+Unit tests cover validation, position sequences, archive batching, the summary math, and the outbox path where S3 upload succeeds and recording delivery fails. Integration tests use testcontainers-go for PostgreSQL, Kafka, and LocalStack. They need a working Docker daemon. One integration test publishes an event once, stops the consumer after `Store.Record` and before the Kafka offset commit, then restarts the same consumer group and checks that redelivery leaves a single audit, ledger, position, and archive record.
 
 ```bash
 go test -race -count=1 -timeout 25m ./...
+make cover-check
 ```
+
+`make cover-check` runs `go test` with `-coverpkg=./internal/...` and fails if statement coverage is below 70%. `cmd/` is excluded, matching `sonar-project.properties`.
 
 ## CI
 
 `.github/workflows/ci.yml` runs:
 
 - `go vet`, golangci-lint, and `go test -race`
+- a coverage gate (`make cover-check`) that fails below 70% statement coverage of `./internal`
 - `terraform fmt -check` and `terraform validate`
 - gosec
 - CodeQL
@@ -213,6 +217,7 @@ The `test` / `test` keys and the `nardi` database password are the local lab def
 - The daily summary object is rewritten from the part files. Overlapping Lambda runs can overwrite that combined object. Each archive object still has its own part file.
 - S3 list-after-write is assumed to see the part that was just stored.
 - Archive batch counters count successful flushes in that process, including a retry after a delivery-mark failure.
+- The outbox query lists undelivered rows and does not claim them. The lab runs one flusher. Concurrent flushers could upload the same batch; `MarkDelivered` is idempotent, and a retry rewrites the same object key.
 - This lab does not claim throughput, latency, or production readiness.
 
 ## License

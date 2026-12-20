@@ -165,6 +165,11 @@ func applyPosition(ctx context.Context, tx pgx.Tx, e event.Event) (*archive.Posi
 }
 
 // Pending returns outbox rows that have no delivery record, oldest first.
+// The lab runs one flusher in the consumer process. This query does not claim
+// rows, so concurrent flushers could upload the same batch. MarkDelivered is
+// idempotent, and a retry rewrites the same object key. A claim pattern such as
+// FOR UPDATE SKIP LOCKED would have to hold a transaction across the S3 upload,
+// or the schema would need a claim column; both are left out on purpose.
 func (s *Store) Pending(ctx context.Context, limit int) ([]archive.Pending, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT o.id, o.event_id, o.payload, o.created_at
