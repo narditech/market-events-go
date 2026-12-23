@@ -4,6 +4,8 @@ Portfolio lab by Francisco Nardi Filho (Nardi Tech).
 
 This is a learning project. It moves **fictional** market and position events through a small Go pipeline. The instruments (`NRD-ALPHA`, `NRD-BETA`, `NRD-GAMMA`) and books (`BOOK-NORTH`, `BOOK-SOUTH`) are made up. Nothing here is connected to an exchange, broker, bank, or client, and nothing here is financial advice or a production trading system.
 
+> **Article series.** A 6-part technical series on this lab is on Nardi Tech: [series index](https://narditech.com/articles/#market-events-go). Start with [part 1: positions that do not double count](https://narditech.com/articles/market-events-go-1-duplicates-and-positions/).
+
 [![CI](https://github.com/narditech/market-events-go/actions/workflows/ci.yml/badge.svg)](https://github.com/narditech/market-events-go/actions/workflows/ci.yml)
 
 ## What it does
@@ -223,3 +225,6 @@ The `test` / `test` keys and the `nardi` database password are the local lab def
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+---
+Built by [Nardi Tech](https://narditech.com).
