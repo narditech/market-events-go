@@ -184,7 +184,8 @@ func applyPosition(ctx context.Context, tx pgx.Tx, e event.Event) (*archive.Posi
 // upload does not hold row locks. Another flusher skips rows whose lease is
 // still live. The same claimer may take its own unexpired rows again, which
 // lets a retry proceed after a failed upload or delivery mark. An expired
-// lease can be taken by any flusher, including after a crash.
+// lease can be taken by any flusher, including after a crash. The result can
+// be shorter than limit, or empty, when another flusher won some of the rows.
 func (s *Store) Pending(ctx context.Context, limit int) ([]archive.Pending, error) {
 	if limit < 1 {
 		return nil, fmt.Errorf("pending limit must be >= 1")
@@ -233,24 +234,59 @@ func (s *Store) Pending(ctx context.Context, limit int) ([]archive.Pending, erro
 	rows.Close()
 
 	if len(ids) > 0 {
-		leaseMS := s.lease.Milliseconds()
-		if leaseMS < 1 {
-			leaseMS = 1
-		}
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO archive_claims (outbox_id, claimed_by, claimed_until)
-			SELECT unnest($1::bigint[]), $2, clock_timestamp() + ($3 * interval '1 millisecond')
-			ON CONFLICT (outbox_id) DO UPDATE
-			SET claimed_by = EXCLUDED.claimed_by,
-			    claimed_until = EXCLUDED.claimed_until
-		`, ids, s.claimerID, leaseMS); err != nil {
-			return nil, fmt.Errorf("claim archive rows: %w", err)
+		out, err = s.claim(ctx, tx, out, ids)
+		if err != nil {
+			return nil, err
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("commit archive claim: %w", err)
 	}
 	return out, nil
+}
+
+// claim reserves the locked rows and returns only the ones this store now holds.
+// The locking query can read a snapshot taken just before another flusher
+// committed its claim or delivery, so its filters are checked again here. This
+// second statement sees those commits, and the row locks held by tx keep other
+// flushers from claiming or delivering the same rows until tx ends.
+func (s *Store) claim(ctx context.Context, tx pgx.Tx, locked []archive.Pending, ids []int64) ([]archive.Pending, error) {
+	leaseMS := s.lease.Milliseconds()
+	if leaseMS < 1 {
+		leaseMS = 1
+	}
+	rows, err := tx.Query(ctx, `
+		INSERT INTO archive_claims AS c (outbox_id, claimed_by, claimed_until)
+		SELECT t.id, $2, clock_timestamp() + ($3 * interval '1 millisecond')
+		FROM unnest($1::bigint[]) AS t(id)
+		WHERE NOT EXISTS (
+			SELECT 1 FROM archive_deliveries d WHERE d.outbox_id = t.id
+		)
+		ON CONFLICT (outbox_id) DO UPDATE
+		SET claimed_by = EXCLUDED.claimed_by,
+		    claimed_until = EXCLUDED.claimed_until
+		WHERE c.claimed_by = EXCLUDED.claimed_by
+		   OR c.claimed_until <= clock_timestamp()
+		RETURNING c.outbox_id
+	`, ids, s.claimerID, leaseMS)
+	if err != nil {
+		return nil, fmt.Errorf("claim archive rows: %w", err)
+	}
+	won, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	if err != nil {
+		return nil, fmt.Errorf("claim archive rows: %w", err)
+	}
+	held := make(map[int64]struct{}, len(won))
+	for _, id := range won {
+		held[id] = struct{}{}
+	}
+	kept := make([]archive.Pending, 0, len(won))
+	for _, row := range locked {
+		if _, ok := held[row.ID]; ok {
+			kept = append(kept, row)
+		}
+	}
+	return kept, nil
 }
 
 // Release drops this store's claims so another flusher can take the rows

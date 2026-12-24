@@ -168,7 +168,7 @@ Invalid JSON and events that fail validation are counted on `market_events_consu
 
 ## Tests
 
-Unit tests cover validation, position sequences, archive batching, the summary math, overlapping archive objects, and the outbox path where S3 upload succeeds and recording delivery fails. Integration tests use testcontainers-go for PostgreSQL, Kafka, and LocalStack. They need a working Docker daemon. One integration test publishes an event once, stops the consumer after `Store.Record` and before the Kafka offset commit, then restarts the same consumer group and checks that redelivery leaves a single audit, ledger, position, and archive record. Other integration tests run two flushers against the same outbox and check lease expiry after a claim is left behind.
+Unit tests cover validation, position sequences, archive batching, the summary math, overlapping archive objects, and the outbox path where S3 upload succeeds and recording delivery fails. Integration tests use testcontainers-go for PostgreSQL, Kafka, and LocalStack. They need a working Docker daemon. One integration test publishes an event once, stops the consumer after `Store.Record` and before the Kafka offset commit, then restarts the same consumer group and checks that redelivery leaves a single audit, ledger, position, and archive record. Other integration tests run two flushers against the same outbox, pause one of them between its snapshot and its row locks while the other claims or delivers the same rows, and check lease expiry after a claim is left behind.
 
 ```bash
 go test -race -count=1 -timeout 25m ./...
@@ -217,10 +217,10 @@ The `test` / `test` keys and the `nardi` database password are the local lab def
 
 - One consumer loop handles a single message at a time.
 - The metrics port has no authentication.
-- The daily summary object is rewritten from the part files. Overlapping Lambda runs can overwrite that combined object. Each archive object still has its own part file. The daily totals count each `event_id` once.
+- The daily summary object is rewritten from the part files. Overlapping Lambda runs can overwrite that combined object. Each archive object still has its own part file. The daily totals count each `event_id` once. A part file written before parts listed their events is rebuilt from its archive object the next time that day is summarized.
 - S3 list-after-write is assumed to see the part that was just stored.
 - Archive batch counters count successful flushes in that process, including a retry after a delivery-mark failure.
-- A flusher claims undelivered outbox rows with `FOR UPDATE SKIP LOCKED` and a 30-second lease in `archive_claims`, then uploads to S3 outside that transaction. A crash leaves the claim until the lease expires. If a lease expires while an upload is still running, another flusher can upload the same rows again. The object key is still built from the first and last outbox ids, so a retry after new rows arrive can leave overlapping archive objects. The daily summary deduplicates those objects by `event_id`.
+- A flusher claims undelivered outbox rows with `FOR UPDATE SKIP LOCKED` and a 30-second lease in `archive_claims`, then uploads to S3 outside that transaction. The lease is written by a second statement that skips rows another flusher has claimed or delivered in the meantime, because the locking query can read a snapshot taken just before that commit. A crash leaves the claim until the lease expires. If a lease expires while an upload is still running, another flusher can upload the same rows again. The object key is still built from the first and last outbox ids, so a retry after new rows arrive can leave overlapping archive objects. The daily summary deduplicates those objects by `event_id`.
 - Delivered outbox rows are kept. This lab does not delete them.
 - This lab does not claim throughput, latency, or production readiness.
 

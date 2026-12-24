@@ -54,6 +54,12 @@ type Part struct {
 	Note                   string      `json:"note"`
 }
 
+// missingEvents reports a part that counts lines but does not list them, which
+// is how parts were stored before the daily file deduplicated by event id.
+func (p Part) missingEvents() bool {
+	return p.LineCount > 0 && len(p.Events) == 0
+}
+
 // Daily is the combined summary for one UTC day.
 type Daily struct {
 	Date                   string    `json:"date"`
@@ -228,7 +234,7 @@ func Merge(date string, parts []Part, generatedAt time.Time) (Daily, error) {
 		}
 		sources[part.SourceKey] = struct{}{}
 		daily.SourceObjects = append(daily.SourceObjects, part.SourceKey)
-		if part.LineCount > 0 && len(part.Events) == 0 {
+		if part.missingEvents() {
 			return Daily{}, fmt.Errorf("part %s is missing event ids", part.SourceKey)
 		}
 		for i, ev := range part.Events {
