@@ -1,4 +1,4 @@
-.PHONY: test test-images test-racevet lint cover cover-check migrate producer consumer lambda-zip tf-fmt tf-validate up down
+.PHONY: test test-images test-race vet lint cover cover-check migrate producer consumer lambda-zip tf-fmt tf-validate up down
 
 # Floor for statement coverage of ./internal (cmd/ is excluded, matching Sonar).
 COVER_MIN ?= 70
