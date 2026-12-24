@@ -129,6 +129,10 @@ func (m *memOutbox) Pending(_ context.Context, limit int) ([]Pending, error) {
 	return out, nil
 }
 
+func (m *memOutbox) Release(_ context.Context, _ []int64) error {
+	return nil
+}
+
 func (m *memOutbox) MarkDelivered(_ context.Context, ids []int64, objectKey string) error {
 	if m.markErr != nil {
 		return m.markErr

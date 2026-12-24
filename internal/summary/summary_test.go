@@ -69,14 +69,20 @@ func TestPartsByDateAndMerge(t *testing.T) {
 		t.Fatalf("accounts = %v", part.Accounts)
 	}
 
-	other := part
-	other.SourceKey = "archives/2024/06/01/outbox-5-5.jsonl"
-	other.LineCount = 1
-	other.EventCounts = Counts{TradeFill: 1}
-	other.Instruments = []string{"NRD-BETA"}
-	other.Accounts = []string{"BOOK-NORTH"}
-	other.GrossTradeFillQuantity = "4"
-	other.GrossTradeFillNotional = "8"
+	other := Part{
+		SourceKey:              "archives/2024/06/01/outbox-5-5.jsonl",
+		Date:                   "2024-06-01",
+		LineCount:              1,
+		EventCounts:            Counts{TradeFill: 1},
+		Instruments:            []string{"NRD-BETA"},
+		Accounts:               []string{"BOOK-NORTH"},
+		GrossTradeFillQuantity: "4",
+		GrossTradeFillNotional: "8",
+		Events: []PartEvent{{
+			ID: "fill-0005", Type: string(event.TypeTradeFill), Instrument: "NRD-BETA",
+			AccountID: "BOOK-NORTH", Quantity: "4", Price: "2",
+		}},
+	}
 
 	generated := time.Date(2024, 6, 2, 0, 0, 0, 0, time.UTC)
 	daily, err := Merge("2024-06-01", []Part{other, part}, generated)
@@ -122,9 +128,81 @@ func TestPartsByDateRejectsUnknownType(t *testing.T) {
 	t.Parallel()
 
 	_, err := PartsByDate("archives/x.jsonl", []archive.Line{{
-		Event:       event.Event{Type: "quote", Instrument: "NRD-ALPHA"},
+		Event:       event.Event{ID: "quote-0001", Type: "quote", Instrument: "NRD-ALPHA"},
 		ProcessedAt: time.Date(2024, 6, 1, 0, 0, 0, 0, time.UTC),
 	}})
+	if err == nil {
+		t.Fatal("expected error")
+	}
+}
+
+func TestPartsByDateCountsDuplicateEventIDOnce(t *testing.T) {
+	t.Parallel()
+
+	day := time.Date(2024, 6, 1, 15, 0, 0, 0, time.UTC)
+	line := archive.Line{
+		Event: event.Event{
+			ID: "fill-0001", Type: event.TypeTradeFill, Instrument: "NRD-ALPHA",
+			AccountID: "BOOK-NORTH", Side: event.SideBuy, Quantity: "2", Price: "5",
+		},
+		ProcessedAt: day,
+	}
+	parts, err := PartsByDate("archives/2024/06/01/outbox-1-2.jsonl", []archive.Line{line, line})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(parts) != 1 || parts[0].LineCount != 1 || parts[0].EventCounts.TradeFill != 1 {
+		t.Fatalf("part = %+v", parts)
+	}
+	if parts[0].GrossTradeFillQuantity != "2" || parts[0].GrossTradeFillNotional != "10" {
+		t.Fatalf("fills = %s %s", parts[0].GrossTradeFillQuantity, parts[0].GrossTradeFillNotional)
+	}
+}
+
+func TestMergeDeduplicatesEventIDsAcrossParts(t *testing.T) {
+	t.Parallel()
+
+	first := Part{
+		SourceKey: "archives/2024/06/01/outbox-1-2.jsonl",
+		Date:      "2024-06-01",
+		LineCount: 2,
+		Events: []PartEvent{
+			{ID: "tick-0001", Type: string(event.TypePriceTick), Instrument: "NRD-ALPHA", Price: "10"},
+			{ID: "fill-0001", Type: string(event.TypeTradeFill), Instrument: "NRD-ALPHA", AccountID: "BOOK-NORTH", Quantity: "2", Price: "5"},
+		},
+	}
+	retry := Part{
+		SourceKey: "archives/2024/06/01/outbox-1-3.jsonl",
+		Date:      "2024-06-01",
+		LineCount: 2,
+		Events: []PartEvent{
+			{ID: "fill-0001", Type: string(event.TypeTradeFill), Instrument: "NRD-ALPHA", AccountID: "BOOK-NORTH", Quantity: "2", Price: "5"},
+			{ID: "fill-0002", Type: string(event.TypeTradeFill), Instrument: "NRD-BETA", AccountID: "BOOK-SOUTH", Quantity: "1", Price: "4"},
+		},
+	}
+	daily, err := Merge("2024-06-01", []Part{retry, first}, time.Date(2024, 6, 2, 0, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if daily.LineCount != 3 || daily.EventCounts != (Counts{PriceTick: 1, TradeFill: 2}) {
+		t.Fatalf("daily = %+v", daily)
+	}
+	if daily.GrossTradeFillQuantity != "3" || daily.GrossTradeFillNotional != "14" {
+		t.Fatalf("fills = %s notional %s", daily.GrossTradeFillQuantity, daily.GrossTradeFillNotional)
+	}
+	if strings.Join(daily.SourceObjects, ",") != first.SourceKey+","+retry.SourceKey {
+		t.Fatalf("sources = %v", daily.SourceObjects)
+	}
+}
+
+func TestMergeRejectsPartWithoutEventIDs(t *testing.T) {
+	t.Parallel()
+
+	_, err := Merge("2024-06-01", []Part{{
+		SourceKey: "archives/x.jsonl",
+		Date:      "2024-06-01",
+		LineCount: 1,
+	}}, time.Now())
 	if err == nil {
 		t.Fatal("expected error")
 	}

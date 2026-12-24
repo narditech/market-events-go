@@ -363,6 +363,7 @@ func truncate(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
 	t.Helper()
 	_, err := pool.Exec(ctx, `
 		TRUNCATE TABLE
+			archive_claims,
 			archive_deliveries,
 			archive_outbox,
 			position_ledger,

@@ -62,6 +62,50 @@ func TestHandleWritesPartAndDailySummary(t *testing.T) {
 	}
 }
 
+func TestHandleDeduplicatesOverlappingArchiveObjects(t *testing.T) {
+	t.Parallel()
+
+	store := newMemStore()
+	first := "archives/2024/06/01/outbox-1-2.jsonl"
+	retry := "archives/2024/06/01/outbox-1-3.jsonl"
+	store.objs[first] = []byte(strings.Join([]string{
+		`{"event":{"id":"tick-0001","type":"price_tick","occurred_at":"2024-06-01T15:00:00Z","instrument":"NRD-ALPHA","price":"10"},"processed_at":"2024-06-01T15:00:00Z"}`,
+		`{"event":{"id":"fill-0001","type":"trade_fill","occurred_at":"2024-06-01T15:00:01Z","instrument":"NRD-ALPHA","account_id":"BOOK-NORTH","side":"buy","quantity":"2","price":"5"},"processed_at":"2024-06-01T15:00:01Z"}`,
+	}, "\n") + "\n")
+	store.objs[retry] = []byte(strings.Join([]string{
+		`{"event":{"id":"fill-0001","type":"trade_fill","occurred_at":"2024-06-01T15:00:01Z","instrument":"NRD-ALPHA","account_id":"BOOK-NORTH","side":"buy","quantity":"2","price":"5"},"processed_at":"2024-06-01T15:00:01Z"}`,
+		`{"event":{"id":"fill-0002","type":"trade_fill","occurred_at":"2024-06-01T15:02:00Z","instrument":"NRD-BETA","account_id":"BOOK-SOUTH","side":"sell","quantity":"1","price":"4"},"processed_at":"2024-06-01T15:02:00Z"}`,
+	}, "\n") + "\n")
+
+	h := &Handler{Store: store, Now: func() time.Time {
+		return time.Date(2024, 6, 1, 16, 0, 0, 0, time.UTC)
+	}}
+	if err := h.Handle(context.Background(), events.S3Event{Records: []events.S3EventRecord{
+		s3record("nardi-tech-lab-archive", first),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Handle(context.Background(), events.S3Event{Records: []events.S3EventRecord{
+		s3record("nardi-tech-lab-archive", retry),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	var daily Daily
+	if err := json.Unmarshal(store.objs[DailyKey("2024-06-01")], &daily); err != nil {
+		t.Fatal(err)
+	}
+	if daily.LineCount != 3 || daily.EventCounts.PriceTick != 1 || daily.EventCounts.TradeFill != 2 {
+		t.Fatalf("daily = %+v", daily)
+	}
+	if daily.GrossTradeFillQuantity != "3" || daily.GrossTradeFillNotional != "14" {
+		t.Fatalf("fills = %s notional %s", daily.GrossTradeFillQuantity, daily.GrossTradeFillNotional)
+	}
+	if len(daily.SourceObjects) != 2 {
+		t.Fatalf("sources = %v", daily.SourceObjects)
+	}
+}
+
 func TestHandleRejectsMalformedArchive(t *testing.T) {
 	t.Parallel()
 
