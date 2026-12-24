@@ -13,10 +13,10 @@ This is a learning project. It moves **fictional** market and position events th
 1. A producer writes simulated price ticks, trade fills, and position updates to Kafka.
 2. A consumer checks each message, ignores duplicates by event id, and applies average-cost position math.
 3. Accepted events are appended to PostgreSQL. A separate `positions` table holds the running projection used to compute the next ledger row.
-4. The same database transaction stores an outbox row. A flusher uploads pending rows to S3 as newline-delimited JSON.
-5. An S3 notification starts a Go Lambda that writes a per-object summary and rebuilds a daily JSON file.
+4. The same database transaction stores an outbox row. A flusher claims pending rows and uploads them to S3 as newline-delimited JSON.
+5. An S3 notification starts a Go Lambda that writes a per-object summary and rebuilds a daily JSON file. The daily file counts each `event_id` once, even when two archive objects overlap.
 
-Kafka offsets are committed after the database transaction. A repeated event id does not change the position. If the process stops after the database commit and before the offset commit, the next start sees the duplicate and skips it. Archive uploads that fail stay in the outbox and are tried again on a later flush.
+Kafka offsets are committed after the database transaction. A repeated event id does not change the position. If the process stops after the database commit and before the offset commit, the next start sees the duplicate and skips it. Archive uploads that fail stay in the outbox and are tried again on a later flush. A retry after new rows have arrived can write a second object that repeats earlier events; the daily summary still counts each event once.
 
 ## Architecture
 
@@ -162,12 +162,13 @@ Append-only:
 Mutable:
 
 - `positions` — current quantity, average price, and realized PnL for each book and instrument
+- `archive_claims` — a short lease that reserves undelivered outbox rows for one flusher
 
 Invalid JSON and events that fail validation are counted on `market_events_consumed_total{result="invalid"}` and the offset is committed. A database error leaves the offset uncommitted and the consumer exits, so a restart reads that message again.
 
 ## Tests
 
-Unit tests cover validation, position sequences, archive batching, the summary math, and the outbox path where S3 upload succeeds and recording delivery fails. Integration tests use testcontainers-go for PostgreSQL, Kafka, and LocalStack. They need a working Docker daemon. One integration test publishes an event once, stops the consumer after `Store.Record` and before the Kafka offset commit, then restarts the same consumer group and checks that redelivery leaves a single audit, ledger, position, and archive record.
+Unit tests cover validation, position sequences, archive batching, the summary math, overlapping archive objects, and the outbox path where S3 upload succeeds and recording delivery fails. Integration tests use testcontainers-go for PostgreSQL, Kafka, and LocalStack. They need a working Docker daemon. One integration test publishes an event once, stops the consumer after `Store.Record` and before the Kafka offset commit, then restarts the same consumer group and checks that redelivery leaves a single audit, ledger, position, and archive record. Other integration tests run two flushers against the same outbox, pause one of them between its snapshot and its row locks while the other claims or delivers the same rows, and check lease expiry after a claim is left behind.
 
 ```bash
 go test -race -count=1 -timeout 25m ./...
@@ -216,10 +217,11 @@ The `test` / `test` keys and the `nardi` database password are the local lab def
 
 - One consumer loop handles a single message at a time.
 - The metrics port has no authentication.
-- The daily summary object is rewritten from the part files. Overlapping Lambda runs can overwrite that combined object. Each archive object still has its own part file.
+- The daily summary object is rewritten from the part files. Overlapping Lambda runs can overwrite that combined object. Each archive object still has its own part file. The daily totals count each `event_id` once. A part file written before parts listed their events is rebuilt from its archive object the next time that day is summarized.
 - S3 list-after-write is assumed to see the part that was just stored.
 - Archive batch counters count successful flushes in that process, including a retry after a delivery-mark failure.
-- The outbox query lists undelivered rows and does not claim them. The lab runs one flusher. Concurrent flushers could upload the same batch; `MarkDelivered` is idempotent, and a retry rewrites the same object key.
+- A flusher claims undelivered outbox rows with `FOR UPDATE SKIP LOCKED` and a 30-second lease in `archive_claims`, then uploads to S3 outside that transaction. The lease is written by a second statement that skips rows another flusher has claimed or delivered in the meantime, because the locking query can read a snapshot taken just before that commit. A crash leaves the claim until the lease expires. If a lease expires while an upload is still running, another flusher can upload the same rows again. The object key is still built from the first and last outbox ids, so a retry after new rows arrive can leave overlapping archive objects. The daily summary deduplicates those objects by `event_id`.
+- Delivered outbox rows are kept. This lab does not delete them.
 - This lab does not claim throughput, latency, or production readiness.
 
 ## License

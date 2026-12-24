@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/shopspring/decimal"
@@ -18,9 +19,13 @@ import (
 	"github.com/narditech/market-events-go/internal/position"
 )
 
+const defaultClaimLease = 30 * time.Second
+
 // Store persists accepted events in PostgreSQL.
 type Store struct {
-	pool *pgxpool.Pool
+	pool      *pgxpool.Pool
+	claimerID string
+	lease     time.Duration
 }
 
 // Result is the outcome of recording one accepted event.
@@ -29,9 +34,19 @@ type Result struct {
 	Line      archive.Line
 }
 
-// New returns a store backed by pool.
+// New returns a store backed by pool. Each store claims outbox rows under its
+// own id so two consumer processes do not share a lease.
 func New(pool *pgxpool.Pool) *Store {
-	return &Store{pool: pool}
+	return &Store{pool: pool, claimerID: uuid.NewString(), lease: defaultClaimLease}
+}
+
+// WithLease sets how long a claimed outbox row stays reserved if the flusher
+// does not mark it delivered or release it. A non-positive duration is ignored.
+func (s *Store) WithLease(lease time.Duration) *Store {
+	if lease > 0 {
+		s.lease = lease
+	}
+	return s
 }
 
 // Record validates nothing itself. The caller validates first.
@@ -164,38 +179,130 @@ func applyPosition(ctx context.Context, tx pgx.Tx, e event.Event) (*archive.Posi
 	}, nil
 }
 
-// Pending returns outbox rows that have no delivery record, oldest first.
-// The lab runs one flusher in the consumer process. This query does not claim
-// rows, so concurrent flushers could upload the same batch. MarkDelivered is
-// idempotent, and a retry rewrites the same object key. A claim pattern such as
-// FOR UPDATE SKIP LOCKED would have to hold a transaction across the S3 upload,
-// or the schema would need a claim column; both are left out on purpose.
+// Pending claims undelivered outbox rows for this store, oldest first.
+// The claim transaction commits before the caller uploads to S3, so a slow
+// upload does not hold row locks. Another flusher skips rows whose lease is
+// still live. The same claimer may take its own unexpired rows again, which
+// lets a retry proceed after a failed upload or delivery mark. An expired
+// lease can be taken by any flusher, including after a crash. The result can
+// be shorter than limit, or empty, when another flusher won some of the rows.
 func (s *Store) Pending(ctx context.Context, limit int) ([]archive.Pending, error) {
-	rows, err := s.pool.Query(ctx, `
+	if limit < 1 {
+		return nil, fmt.Errorf("pending limit must be >= 1")
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin claim tx: %w", err)
+	}
+	defer rollback(ctx, tx)
+
+	rows, err := tx.Query(ctx, `
 		SELECT o.id, o.event_id, o.payload, o.created_at
 		FROM archive_outbox o
-		LEFT JOIN archive_deliveries d ON d.outbox_id = o.id
-		WHERE d.outbox_id IS NULL
+		WHERE NOT EXISTS (
+			SELECT 1 FROM archive_deliveries d WHERE d.outbox_id = o.id
+		)
+		AND NOT EXISTS (
+			SELECT 1 FROM archive_claims c
+			WHERE c.outbox_id = o.id
+			  AND c.claimed_until > clock_timestamp()
+			  AND c.claimed_by <> $2
+		)
 		ORDER BY o.id
 		LIMIT $1
-	`, limit)
+		FOR UPDATE OF o SKIP LOCKED
+	`, limit, s.claimerID)
 	if err != nil {
 		return nil, fmt.Errorf("list pending archive rows: %w", err)
 	}
-	defer rows.Close()
 
 	var out []archive.Pending
+	var ids []int64
 	for rows.Next() {
 		var row archive.Pending
 		if err := rows.Scan(&row.ID, &row.EventID, &row.Payload, &row.CreatedAt); err != nil {
+			rows.Close()
 			return nil, fmt.Errorf("scan pending archive row: %w", err)
 		}
 		out = append(out, row)
+		ids = append(ids, row.ID)
 	}
 	if err := rows.Err(); err != nil {
+		rows.Close()
 		return nil, fmt.Errorf("iterate pending archive rows: %w", err)
 	}
+	rows.Close()
+
+	if len(ids) > 0 {
+		out, err = s.claim(ctx, tx, out, ids)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit archive claim: %w", err)
+	}
 	return out, nil
+}
+
+// claim reserves the locked rows and returns only the ones this store now holds.
+// The locking query can read a snapshot taken just before another flusher
+// committed its claim or delivery, so its filters are checked again here. This
+// second statement sees those commits, and the row locks held by tx keep other
+// flushers from claiming or delivering the same rows until tx ends.
+func (s *Store) claim(ctx context.Context, tx pgx.Tx, locked []archive.Pending, ids []int64) ([]archive.Pending, error) {
+	leaseMS := s.lease.Milliseconds()
+	if leaseMS < 1 {
+		leaseMS = 1
+	}
+	rows, err := tx.Query(ctx, `
+		INSERT INTO archive_claims AS c (outbox_id, claimed_by, claimed_until)
+		SELECT t.id, $2, clock_timestamp() + ($3 * interval '1 millisecond')
+		FROM unnest($1::bigint[]) AS t(id)
+		WHERE NOT EXISTS (
+			SELECT 1 FROM archive_deliveries d WHERE d.outbox_id = t.id
+		)
+		ON CONFLICT (outbox_id) DO UPDATE
+		SET claimed_by = EXCLUDED.claimed_by,
+		    claimed_until = EXCLUDED.claimed_until
+		WHERE c.claimed_by = EXCLUDED.claimed_by
+		   OR c.claimed_until <= clock_timestamp()
+		RETURNING c.outbox_id
+	`, ids, s.claimerID, leaseMS)
+	if err != nil {
+		return nil, fmt.Errorf("claim archive rows: %w", err)
+	}
+	won, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	if err != nil {
+		return nil, fmt.Errorf("claim archive rows: %w", err)
+	}
+	held := make(map[int64]struct{}, len(won))
+	for _, id := range won {
+		held[id] = struct{}{}
+	}
+	kept := make([]archive.Pending, 0, len(won))
+	for _, row := range locked {
+		if _, ok := held[row.ID]; ok {
+			kept = append(kept, row)
+		}
+	}
+	return kept, nil
+}
+
+// Release drops this store's claims so another flusher can take the rows
+// without waiting for the lease to expire.
+func (s *Store) Release(ctx context.Context, ids []int64) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	if _, err := s.pool.Exec(ctx, `
+		DELETE FROM archive_claims
+		WHERE outbox_id = ANY($1::bigint[])
+		  AND claimed_by = $2
+	`, ids, s.claimerID); err != nil {
+		return fmt.Errorf("release archive claims: %w", err)
+	}
+	return nil
 }
 
 // MarkDelivered records that the given outbox rows were uploaded to objectKey.
@@ -214,6 +321,12 @@ func (s *Store) MarkDelivered(ctx context.Context, ids []int64, objectKey string
 		ON CONFLICT (outbox_id) DO NOTHING
 	`, ids, objectKey); err != nil {
 		return fmt.Errorf("insert archive deliveries: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM archive_claims
+		WHERE outbox_id = ANY($1::bigint[])
+	`, ids); err != nil {
+		return fmt.Errorf("clear archive claims: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit archive deliveries: %w", err)

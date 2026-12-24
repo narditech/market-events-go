@@ -41,15 +41,15 @@ func (h *Handler) Handle(ctx context.Context, evt events.S3Event) error {
 		if !isArchiveObject(key) {
 			continue
 		}
-		dates, err := h.writeParts(ctx, bucket, key)
+		parts, err := h.writeParts(ctx, bucket, key)
 		if err != nil {
 			return err
 		}
 		if seen[bucket] == nil {
 			seen[bucket] = map[string]struct{}{}
 		}
-		for _, date := range dates {
-			seen[bucket][date] = struct{}{}
+		for _, part := range parts {
+			seen[bucket][part.Date] = struct{}{}
 		}
 	}
 	for bucket, dates := range seen {
@@ -62,7 +62,7 @@ func (h *Handler) Handle(ctx context.Context, evt events.S3Event) error {
 	return nil
 }
 
-func (h *Handler) writeParts(ctx context.Context, bucket, key string) ([]string, error) {
+func (h *Handler) writeParts(ctx context.Context, bucket, key string) ([]Part, error) {
 	body, err := h.Store.Get(ctx, bucket, key)
 	if err != nil {
 		return nil, err
@@ -78,7 +78,6 @@ func (h *Handler) writeParts(ctx context.Context, bucket, key string) ([]string,
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", key, err)
 	}
-	dates := make([]string, 0, len(parts))
 	for _, part := range parts {
 		encoded, err := json.MarshalIndent(part, "", "  ")
 		if err != nil {
@@ -88,9 +87,24 @@ func (h *Handler) writeParts(ctx context.Context, bucket, key string) ([]string,
 		if err := h.Store.Put(ctx, bucket, PartKey(part.Date, key), "application/json", encoded); err != nil {
 			return nil, err
 		}
-		dates = append(dates, part.Date)
 	}
-	return dates, nil
+	return parts, nil
+}
+
+// refreshPart rewrites a part stored before parts listed their events. Without
+// the event ids the daily file cannot be deduplicated, so the part is built
+// again from its archive object.
+func (h *Handler) refreshPart(ctx context.Context, bucket string, old Part) (Part, error) {
+	parts, err := h.writeParts(ctx, bucket, old.SourceKey)
+	if err != nil {
+		return Part{}, fmt.Errorf("refresh part: %w", err)
+	}
+	for _, part := range parts {
+		if part.Date == old.Date {
+			return part, nil
+		}
+	}
+	return Part{}, fmt.Errorf("refresh part: %s has no lines for %s", old.SourceKey, old.Date)
 }
 
 func (h *Handler) rebuild(ctx context.Context, bucket, date string, generatedAt time.Time) error {
@@ -110,6 +124,11 @@ func (h *Handler) rebuild(ctx context.Context, bucket, date string, generatedAt 
 		var part Part
 		if err := json.Unmarshal(body, &part); err != nil {
 			return fmt.Errorf("%s: %w", key, err)
+		}
+		if part.missingEvents() {
+			if part, err = h.refreshPart(ctx, bucket, part); err != nil {
+				return fmt.Errorf("%s: %w", key, err)
+			}
 		}
 		parts = append(parts, part)
 	}

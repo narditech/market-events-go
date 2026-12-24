@@ -3,6 +3,7 @@ package archive
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -14,6 +15,7 @@ import (
 type Outbox interface {
 	Pending(ctx context.Context, limit int) ([]Pending, error)
 	MarkDelivered(ctx context.Context, ids []int64, objectKey string) error
+	Release(ctx context.Context, ids []int64) error
 }
 
 // Uploader stores one archive object.
@@ -50,8 +52,10 @@ func (f *Flusher) Run(ctx context.Context) error {
 	}
 }
 
-// Flush uploads one batch, grouped by the UTC day of the outbox row.
-func (f *Flusher) Flush(ctx context.Context) error {
+// Flush claims one batch, uploads it grouped by the UTC day of the outbox row,
+// and records delivery. A failed upload or delivery mark releases the remaining
+// claim so another flusher does not have to wait for the lease.
+func (f *Flusher) Flush(ctx context.Context) (err error) {
 	if f.BatchSize < 1 {
 		return fmt.Errorf("batch size must be >= 1")
 	}
@@ -62,6 +66,19 @@ func (f *Flusher) Flush(ctx context.Context) error {
 	if len(pending) == 0 {
 		return nil
 	}
+
+	claimed := make([]int64, len(pending))
+	for i, row := range pending {
+		claimed[i] = row.ID
+	}
+	defer func() {
+		if err == nil || len(claimed) == 0 {
+			return
+		}
+		if relErr := f.Store.Release(context.WithoutCancel(ctx), claimed); relErr != nil {
+			err = errors.Join(err, fmt.Errorf("release claim: %w", relErr))
+		}
+	}()
 
 	groups := map[string][]Pending{}
 	var order []string
@@ -75,11 +92,26 @@ func (f *Flusher) Flush(ctx context.Context) error {
 
 	for _, day := range order {
 		batch := groups[day]
-		if err := f.flushDay(ctx, day, batch); err != nil {
-			return err
+		if flushErr := f.flushDay(ctx, day, batch); flushErr != nil {
+			return flushErr
 		}
+		claimed = dropIDs(claimed, batch)
 	}
 	return nil
+}
+
+func dropIDs(claimed []int64, batch []Pending) []int64 {
+	drop := map[int64]struct{}{}
+	for _, row := range batch {
+		drop[row.ID] = struct{}{}
+	}
+	kept := claimed[:0]
+	for _, id := range claimed {
+		if _, ok := drop[id]; !ok {
+			kept = append(kept, id)
+		}
+	}
+	return kept
 }
 
 func (f *Flusher) flushDay(ctx context.Context, day string, batch []Pending) error {

@@ -1,11 +1,33 @@
-.PHONY: test test-race vet lint cover cover-check migrate producer consumer lambda-zip tf-fmt tf-validate up down
+.PHONY: test test-images test-race vet lint cover cover-check migrate producer consumer lambda-zip tf-fmt tf-validate up down
 
 # Floor for statement coverage of ./internal (cmd/ is excluded, matching Sonar).
 COVER_MIN ?= 70
 COVERPROFILE ?= coverage.out
 
+# Images the integration tests start. testcontainers-go v0.34.0 ignores an error
+# reported while a pull is streaming, so CI pulls them first and retries.
+TEST_IMAGES := \
+	testcontainers/ryuk:0.10.2 \
+	postgres:16-alpine \
+	confluentinc/confluent-local:7.5.0 \
+	localstack/localstack:4.4
+PULL_RETRY_DELAY ?= 10
+
 test:
 	go test -count=1 ./...
+
+test-images:
+	@for image in $(TEST_IMAGES); do \
+		attempt=1; \
+		until docker pull --quiet "$$image"; do \
+			if [ $$attempt -ge 4 ]; then \
+				echo "could not pull $$image after $$attempt attempts"; \
+				exit 1; \
+			fi; \
+			sleep $$(($(PULL_RETRY_DELAY) * attempt)); \
+			attempt=$$((attempt + 1)); \
+		done; \
+	done
 
 test-race:
 	go test -race -count=1 -timeout 25m ./...
